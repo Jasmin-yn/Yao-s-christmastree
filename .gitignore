@@ -22,12 +22,5 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-# Personal media folders
-photos/
-pictures/
-music/
-audio/
 
-# Personal photos and music - do not upload
-/public/photos/
-/public/music/
+

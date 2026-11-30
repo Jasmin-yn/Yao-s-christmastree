@@ -310,8 +310,8 @@ function ChristmasIntro({ onComplete }: { onComplete: () => void }) {
 
 
 // 此处是源代码
-// --- 动态生成照片列表 (top.jpg + 1.jpg 到 31.jpg) ---
-const TOTAL_NUMBERED_PHOTOS = 8;
+// --- 动态生成照片列表 (top.jpg + 1.jpg 到 30.jpg) ---
+const TOTAL_NUMBERED_PHOTOS = 30;
 // 修改：将 top.jpg 加入到数组开头
 const bodyPhotoPaths = [
   '/photos/top.jpg',
