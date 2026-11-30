@@ -312,12 +312,14 @@ function ChristmasIntro({ onComplete }: { onComplete: () => void }) {
 // 此处是源代码
 // --- 动态生成照片列表 (top.jpg + 1.jpg 到 30.jpg) ---
 const TOTAL_NUMBERED_PHOTOS = 30;
-// 修改：将 top.jpg 加入到数组开头
-const bodyPhotoPaths = [
-  '/photos/top.jpg',
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `/photos/${i + 1}.jpg`)
-];
 
+const bodyPhotoPaths = [
+  `${import.meta.env.BASE_URL}photos/top.jpg`,
+  ...Array.from(
+    { length: TOTAL_NUMBERED_PHOTOS },
+    (_, i) => `${import.meta.env.BASE_URL}photos/${i + 1}.jpg`
+  )
+];
 // --- 视觉配置 ---
 const CONFIG = {
   colors: {
@@ -1112,7 +1114,7 @@ Merry Christmas ❤️`,
   style={{ width: '220px', height: '35px' }}
 
   >npm
-    <source src="/music/christmas.mp3" type="audio/mpeg" />
+    <source src={`${import.meta.env.BASE_URL}music/christmas.mp3`} type="audio/mpeg" />
     Your browser does not support audio.
   </audio>
 </div>
