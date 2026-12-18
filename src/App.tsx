@@ -739,23 +739,45 @@ const Experience = ({
   );
 };
 
-// --- Gesture Controller ---
+// --- Gesture Controller (Improved Sensitivity & Stability) ---
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const GestureController = ({ onGesture, onMove, onStatus, onPointing, onSwipe, debugMode }: any) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // 用 ref 保存回调，避免频繁重新加载 AI 模型
+  // ===== 手感调节区：以后觉得太灵敏/不够灵敏只改这 4 个数字 =====
+  const SWIPE_THRESHOLD = 0.06;   // 滑动距离阈值（画面宽度的 6%，越大越稳、越小越灵敏）
+  const SWIPE_WINDOW_MS = 350;    // 滑动检测窗口（只看最近 350ms 内的位移）
+  const SWIPE_COOLDOWN_MS = 500;  // 切图冷却时间（防止甩一次连切好几张）
+  const POINT_GRACE_MS = 300;     // 容错时间（甩太快短暂没认出单指时，不打断滑动）
+
+  // 用 ref 保存最新回调与 debug 状态，避免切换 DEBUG 时重新加载模型
   const callbacksRef = useRef({ onGesture, onMove, onStatus, onPointing, onSwipe });
   callbacksRef.current = { onGesture, onMove, onStatus, onPointing, onSwipe };
+  const debugModeRef = useRef(debugMode);
+  debugModeRef.current = debugMode;
 
-  // 记录单指滑动的起始位置与冷却时间
-  const lastXRef = useRef<number | null>(null);
+  // 记录最近的食指轨迹、上次切图时间、上次识别到单指的时间
+  const historyRef = useRef<{ x: number; t: number }[]>([]);
   const lastSwipeTimeRef = useRef<number>(0);
+  const lastPointingTimeRef = useRef<number>(0);
 
   useEffect(() => {
-    let gestureRecognizer: GestureRecognizer;
-    let requestRef: number;
+    let gestureRecognizer: GestureRecognizer | undefined;
+    let activeStream: MediaStream | undefined;
+    let requestRef = 0;
+    let lastVideoTime = -1;
+    let isCancelled = false;
+
+    // 改用“关节点到手腕的距离”判断单指，手指歪着甩动也能稳定识别
+    const isSingleFingerUp = (lm: { x: number; y: number }[]) => {
+      const dist = (i: number) => Math.hypot(lm[i].x - lm[0].x, lm[i].y - lm[0].y);
+      const indexExtended = dist(8) > dist(6) * 1.1;
+      const middleCurled = dist(12) < dist(10) * 1.15;
+      const ringCurled = dist(16) < dist(14) * 1.15;
+      const pinkyCurled = dist(20) < dist(18) * 1.15;
+      return indexExtended && middleCurled && ringCurled && pinkyCurled;
+    };
 
     const setup = async () => {
       callbacksRef.current.onStatus("DOWNLOADING AI...");
@@ -769,9 +791,16 @@ const GestureController = ({ onGesture, onMove, onStatus, onPointing, onSwipe, d
           runningMode: "VIDEO",
           numHands: 1
         });
+        if (isCancelled) return;
+
         callbacksRef.current.onStatus("REQUESTING CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          if (isCancelled) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          activeStream = stream;
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
             videoRef.current.play();
@@ -787,81 +816,115 @@ const GestureController = ({ onGesture, onMove, onStatus, onPointing, onSwipe, d
     };
 
     const predictWebcam = () => {
-      if (gestureRecognizer && videoRef.current && canvasRef.current) {
-        if (videoRef.current.videoWidth > 0) {
-          const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
-          const ctx = canvasRef.current.getContext("2d");
-          if (ctx && debugMode) {
-            ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-            canvasRef.current.width = videoRef.current.videoWidth;
-            canvasRef.current.height = videoRef.current.videoHeight;
-            if (results.landmarks) {
-              for (const landmarks of results.landmarks) {
-                const drawingUtils = new DrawingUtils(ctx);
-                drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
-                drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
-              }
+      if (isCancelled) return;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+
+      // 仅在摄像头产生新画面时才跑一次识别，避免重复计算拖慢帧率
+      if (gestureRecognizer && video && canvas && video.videoWidth > 0 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const results = gestureRecognizer.recognizeForVideo(video, performance.now());
+        const showDebug = debugModeRef.current;
+        const ctx = canvas.getContext("2d");
+
+        if (ctx && showDebug) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          if (results.landmarks) {
+            for (const landmarks of results.landmarks) {
+              const drawingUtils = new DrawingUtils(ctx);
+              drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
+              drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
             }
-          } else if (ctx && !debugMode) {
-            ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
           }
-
-          if (results.gestures.length > 0) {
-            const name = results.gestures[0][0].categoryName;
-            const score = results.gestures[0][0].score;
-
-            if (score > 0.4) {
-              if (name === "Pointing_Up") {
-                // ☝️ 识别到单指向上：放大照片并检测左右滑动
-                callbacksRef.current.onPointing?.();
-                callbacksRef.current.onMove(0); // 看照片时暂停旋转圣诞树
-
-                if (results.landmarks.length > 0) {
-                  const currentX = results.landmarks[0][8].x; // 8号关键点是食指指尖
-                  const now = Date.now();
-
-                  if (lastXRef.current === null) {
-                    lastXRef.current = currentX;
-                  } else if (now - lastSwipeTimeRef.current > 800) {
-                    const deltaX = currentX - lastXRef.current;
-                    // 摄像头是镜像的：向右滑 x 减小，向左滑 x 增大
-                    if (deltaX < -0.10) {
-                      callbacksRef.current.onSwipe?.('next');
-                      lastSwipeTimeRef.current = now;
-                      lastXRef.current = currentX;
-                    } else if (deltaX > 0.10) {
-                      callbacksRef.current.onSwipe?.('prev');
-                      lastSwipeTimeRef.current = now;
-                      lastXRef.current = currentX;
-                    }
-                  }
-                }
-                if (debugMode) callbacksRef.current.onStatus("DETECTED: Pointing_Up (Photo Mode)");
-              } else {
-                // 其他手势：重置滑动起点，恢复圣诞树控制
-                lastXRef.current = null;
-                if (name === "Open_Palm") callbacksRef.current.onGesture("CHAOS");
-                if (name === "Closed_Fist") callbacksRef.current.onGesture("FORMED");
-                if (debugMode) callbacksRef.current.onStatus(`DETECTED: ${name}`);
-
-                if (results.landmarks.length > 0) {
-                  const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                  callbacksRef.current.onMove(Math.abs(speed) > 0.01 ? speed : 0);
-                }
-              }
-            }
-          } else {
-            lastXRef.current = null;
-            callbacksRef.current.onMove(0);
-            if (debugMode) callbacksRef.current.onStatus("AI READY: NO HAND");
-          }
+        } else if (ctx && !showDebug) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
-        requestRef = requestAnimationFrame(predictWebcam);
+
+        const lm = results.landmarks.length > 0 ? results.landmarks[0] : null;
+        const topGesture = results.gestures.length > 0 ? results.gestures[0][0] : null;
+        const gestureName = topGesture && topGesture.score > 0.4 ? topGesture.categoryName : "";
+        const now = Date.now();
+
+        // 高置信度的张开手掌/握拳优先用于退出照片并控制圣诞树
+        const isExplicitTreeGesture =
+          topGesture !== null &&
+          topGesture.score > 0.55 &&
+          (gestureName === "Open_Palm" || gestureName === "Closed_Fist");
+
+        // 只要关节点判断为单指，或模型认出 Pointing_Up，都算单指模式
+        const isPointingNow =
+          (lm !== null && isSingleFingerUp(lm)) ||
+          gestureName === "Pointing_Up";
+
+        if (lm !== null) {
+          if (isExplicitTreeGesture) {
+            historyRef.current = [];
+            lastPointingTimeRef.current = 0;
+            callbacksRef.current.onGesture(gestureName === "Open_Palm" ? "CHAOS" : "FORMED");
+            if (showDebug) callbacksRef.current.onStatus(`DETECTED: ${gestureName}`);
+
+            const speed = (0.5 - lm[0].x) * 0.15;
+            callbacksRef.current.onMove(Math.abs(speed) > 0.01 ? speed : 0);
+          } else if (isPointingNow || (now - lastPointingTimeRef.current < POINT_GRACE_MS)) {
+            if (isPointingNow) {
+              lastPointingTimeRef.current = now;
+              callbacksRef.current.onPointing?.();
+            }
+            callbacksRef.current.onMove(0);
+
+            if (now - lastSwipeTimeRef.current <= SWIPE_COOLDOWN_MS) {
+              // 冷却期间清空轨迹，防止手回弹到中间时误触发反向切图
+              historyRef.current = [];
+            } else {
+              const currentX = lm[8].x; // 8 号点是食指指尖
+              historyRef.current.push({ x: currentX, t: now });
+              historyRef.current = historyRef.current.filter((p) => now - p.t <= SWIPE_WINDOW_MS);
+
+              if (historyRef.current.length >= 2) {
+                const startX = historyRef.current[0].x;
+                const deltaX = currentX - startX;
+
+                // 摄像头画面为镜像：往右甩 x 减小，往左甩 x 增大
+                // 如果想改成“左滑下一张、右滑上一张”，把下面的 'next' 和 'prev' 对调即可
+                if (deltaX < -SWIPE_THRESHOLD) {
+                  callbacksRef.current.onSwipe?.('next');
+                  lastSwipeTimeRef.current = now;
+                  historyRef.current = [];
+                } else if (deltaX > SWIPE_THRESHOLD) {
+                  callbacksRef.current.onSwipe?.('prev');
+                  lastSwipeTimeRef.current = now;
+                  historyRef.current = [];
+                }
+              }
+            }
+            if (showDebug) callbacksRef.current.onStatus("DETECTED: Pointing (Photo Mode)");
+          } else {
+            historyRef.current = [];
+            if (showDebug) callbacksRef.current.onStatus(`DETECTED: ${gestureName || 'HAND'}`);
+            const speed = (0.5 - lm[0].x) * 0.15;
+            callbacksRef.current.onMove(Math.abs(speed) > 0.01 ? speed : 0);
+          }
+        } else {
+          if (now - lastPointingTimeRef.current > POINT_GRACE_MS) {
+            historyRef.current = [];
+          }
+          callbacksRef.current.onMove(0);
+          if (showDebug) callbacksRef.current.onStatus("AI READY: NO HAND");
+        }
       }
+
+      requestRef = requestAnimationFrame(predictWebcam);
     };
+
     setup();
-    return () => cancelAnimationFrame(requestRef);
-  }, [debugMode]);
+    return () => {
+      isCancelled = true;
+      cancelAnimationFrame(requestRef);
+      activeStream?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   return (
     <>
